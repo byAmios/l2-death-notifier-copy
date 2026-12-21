@@ -20,7 +20,7 @@
 //! маленького bootstrap-загрузчика), поэтому .ps1 на диск НЕ пишется.
 //! WinRT-декодер (WIC) читает BMP из памяти → OcrEngine.RecognizeAsync →
 //! распознанный текст в stdout. Stdout/stderr дочернего процесса ОБЯЗАТЕЛЬНО
-//! piped: без этого `wait_with_output()` возвращает пустые буферы.
+//! piped и вычитываются отдельно от ожидания процесса.
 //!
 //! Порядок создания движка (зеркалится в [`pick_lang_tag`]):
 //! СНАЧАЛА AvailableRecognizerLanguages → сбор тегов; затем кандидаты по
@@ -467,7 +467,7 @@ try {
         param($op, $type)
         $m = $asTaskGeneric.MakeGenericMethod($type)
         $t = $m.Invoke($null, @($op))
-        if (-not $t.Wait(4500)) { throw "timeout ожидания WinRT-операции ($type)" }
+        if (-not $t.Wait(2500)) { throw "timeout ожидания WinRT-операции ($type)" }
         return $t
     }
     function Invoke-OcrPass {
@@ -921,8 +921,7 @@ pub fn recognize_text(bgra: &[u8], w: usize, h: usize, lang: &str) -> Result<Ocr
 }
 
 /// Запускает процесс с piped stdin/stdout/stderr: stdin-буфер пишется в
-/// отдельном потоке (иначе дедлок на большом BMP), stdout/stderr вычитывает
-/// поток с инициализацией COM/WinRT (MTA). Жёсткий таймаут.
+/// отдельном потоке, stdout/stderr вычитываются параллельными потоками.
 fn run_process_with_stdin(
     mut cmd: std::process::Command,
     stdin_payload: Vec<u8>,
@@ -936,6 +935,16 @@ fn run_process_with_stdin(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("запуск процесса OCR: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "stdout-поток OCR недоступен".to_string())?;
+    let mut child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "stderr-поток OCR недоступен".to_string())?;
     let mut child_stdin = child
         .stdin
         .take()
@@ -947,20 +956,74 @@ fn run_process_with_stdin(
         use std::io::Write;
         let _ = child_stdin.write_all(&stdin_payload);
     });
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        // COM/WinRT: рабочий поток инициализирует MTA сам (RAII-guard снимет
-        // apartment при выходе, даже при panic); на апартмент UI-потока не
-        // полагаемся.
-        let _com = crate::win::ComGuard::new_mta();
-        let out = child.wait_with_output();
-        let _ = tx.send(out);
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let result = child_stdout
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|e| format!("чтение stdout процесса OCR: {e}"));
+        let _ = stdout_tx.send(result);
     });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(o)) => Ok(o),
-        Ok(Err(e)) => Err(format!("ожидание процесса OCR: {e}")),
-        Err(_) => Err("OCR timeout (движок не ответил вовремя)".into()),
-    }
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let result = child_stderr
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|e| format!("чтение stderr процесса OCR: {e}"));
+        let _ = stderr_tx.send(result);
+    });
+
+    let collect_output = || {
+        let stdout = stdout_rx.recv();
+        let stderr = stderr_rx.recv();
+        let stdout_joined = stdout_reader.join();
+        let stderr_joined = stderr_reader.join();
+        match (stdout, stderr, stdout_joined, stderr_joined) {
+            (Ok(Ok(stdout)), Ok(Ok(stderr)), Ok(()), Ok(())) => Ok((stdout, stderr)),
+            (Err(_), _, _, _) => Err("канал stdout процесса OCR закрыт".to_string()),
+            (_, Err(_), _, _) => Err("канал stderr процесса OCR закрыт".to_string()),
+            (Ok(Err(e)), _, _, _) => Err(e),
+            (_, Ok(Err(e)), _, _) => Err(e),
+            (_, _, Err(_), _) => {
+                Err("поток чтения stdout процесса OCR завершился с ошибкой".into())
+            }
+            (_, _, _, Err(_)) => {
+                Err("поток чтения stderr процесса OCR завершился с ошибкой".into())
+            }
+        }
+    };
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = collect_output();
+                return Err("OCR timeout: процесс остановлен".into());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = collect_output();
+                return Err(format!("ожидание процесса OCR: {e}"));
+            }
+        }
+    };
+    let (stdout, stderr) = collect_output()?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Доступные языки OCR из диагностики скрипта: строка `diag langs=[...]`.
