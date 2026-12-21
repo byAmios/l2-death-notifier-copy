@@ -469,6 +469,8 @@ struct ClientState {
     // --- смешивается с тревогой смерти.
     /// Сколько сканов подряд окно переподключения не видно (для сброса взвода).
     disconnect_missing: u32,
+    /// Сколько сканов подряд окно переподключения видно.
+    disconnect_seen_streak: u32,
     /// Уведомление о дисконнекте взведено: при появлении окна можно отправлять.
     disconnect_armed: bool,
     /// Уведомление о дисконнекте отправлено в очередь и ждёт ответа.
@@ -513,6 +515,7 @@ impl ClientState {
             last_error: None,
             last_alert_hms: None,
             disconnect_missing: 0,
+            disconnect_seen_streak: 0,
             disconnect_armed: true,
             disconnect_awaiting: false,
             disconnect_retry_pending: false,
@@ -570,6 +573,7 @@ impl ClientState {
             self.resurrection_fail_streak = 0;
             self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
+            self.disconnect_seen_streak = 0;
         }
         self.last_pid = pid;
     }
@@ -598,11 +602,21 @@ impl ClientState {
     /// Сбрасывает взвод уведомления о дисконнекте (окно исчезло — следующее
     /// появление снова вызовёт уведомление).
     fn rearm_disconnect(&mut self) {
+        self.disconnect_seen_streak = 0;
         self.disconnect_armed = true;
         self.disconnect_retry_pending = false;
         self.disconnect_attempts = 0;
         self.disconnect_next_retry = None;
         self.disconnect_last_error = None;
+    }
+
+    fn track_disconnect_seen(&mut self, seen: bool) -> bool {
+        if seen {
+            self.disconnect_seen_streak = self.disconnect_seen_streak.saturating_add(1);
+        } else {
+            self.disconnect_seen_streak = 0;
+        }
+        self.disconnect_seen_streak >= CONFIRM_SCANS
     }
 }
 
@@ -1728,6 +1742,7 @@ impl MonitorEngine {
         let enable_disc = cfg.enable_disconnect_detection;
         // HWND окон с видимым диалогом «Переподключение».
         let mut disc_seen: HashSet<usize> = HashSet::new();
+        let mut disconnect_confirming = false;
         // Заметка «подавлено по интервалу» перестраивается каждым сканом.
         self.alert_suppressed_note = None;
         for w in &windows {
@@ -1793,9 +1808,16 @@ impl MonitorEngine {
                 if seen {
                     disc_seen.insert(w.hwnd);
                     st.disconnect_missing = 0;
+                    let disconnect_confirmed = st.track_disconnect_seen(true);
+                    if !disconnect_confirmed && st.disconnect_armed && !st.disconnect_awaiting {
+                        disconnect_confirming = true;
+                    }
                     let retry_due = st.disconnect_retry_pending
                         && st.disconnect_next_retry.is_none_or(|t| now >= t);
-                    if !st.disconnect_awaiting && (st.disconnect_armed || retry_due) {
+                    if disconnect_confirmed
+                        && !st.disconnect_awaiting
+                        && (st.disconnect_armed || retry_due)
+                    {
                         let token = cfg.token.trim().to_string();
                         let chat_id = cfg.chat_id.trim().to_string();
                         if token.is_empty() || chat_id.is_empty() {
@@ -1859,6 +1881,7 @@ impl MonitorEngine {
                         }
                     }
                 } else {
+                    st.track_disconnect_seen(false);
                     // Окно перекрыто/свёрнуто, захват не удался или диалог
                     // исчез: через DISCONNECT_REARM_SCANS сканов взводим
                     // триггер, чтобы следующее появление снова вызвало
@@ -2018,6 +2041,11 @@ impl MonitorEngine {
         });
 
         let mut status = self.build_status(&windows, &detected);
+        if disconnect_confirming {
+            status.state = MonitorState::LowHpConfirming;
+            status.severity = Severity::Warn;
+            status.headline = "Окно Переподключение обнаружено, подтверждение…".into();
+        }
         if let Some(note) = &self.alert_suppressed_note {
             status.detail.push_str("\n");
             status.detail.push_str(note);
@@ -2248,10 +2276,15 @@ mod tests {
         let mut st = ClientState::new();
         st.note_pid(111);
         st.death_latched = true;
+        st.disconnect_seen_streak = 1;
         st.note_pid(222);
         assert!(
             !st.death_latched,
             "смена PID (персонаж/окно) снимает защёлку"
+        );
+        assert_eq!(
+            st.disconnect_seen_streak, 0,
+            "смена PID сбрасывает серию обнаружения дисконнекта"
         );
         st.death_latched = true;
         st.note_pid(222);
@@ -2299,6 +2332,33 @@ mod tests {
         assert!(
             !death_due_now(&states, hwnd_b),
             "окно B не должно объединяться"
+        );
+    }
+
+    #[test]
+    fn disconnect_requires_two_consecutive_scans() {
+        let mut st = ClientState::new();
+        assert!(
+            !st.track_disconnect_seen(true),
+            "после одного скана тревогу не отправляем"
+        );
+        assert_eq!(st.disconnect_seen_streak, 1);
+        assert!(
+            st.track_disconnect_seen(true),
+            "после двух подряд сканов окно подтверждено"
+        );
+        assert_eq!(st.disconnect_seen_streak, 2);
+        assert!(
+            !st.track_disconnect_seen(false),
+            "пропуск сбрасывает серию и подтверждение"
+        );
+        assert_eq!(st.disconnect_seen_streak, 0);
+
+        st.track_disconnect_seen(true);
+        st.rearm_disconnect();
+        assert_eq!(
+            st.disconnect_seen_streak, 0,
+            "перевзвод сбрасывает серию обнаружения"
         );
     }
 
