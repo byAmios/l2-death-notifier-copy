@@ -1734,11 +1734,18 @@ pub fn detect_killer(
 /// кнопка «В ближайший город». Это подтверждение НАСТОЯЩЕЙ смерти: при баге /
 /// телепорте / ресинке (персонаж жив, а HP в HUD обнулилось) окна воскрешения
 /// нет, поэтому такую «смерть» не подтверждаем и ложное уведомление не шлём.
-/// Проверка нечувствительна к регистру и к OCR-искажению заголовка (ищем
-/// основу «…воскрешен…», а не полное слово).
+/// Проверка нечувствительна к регистру и распознаёт русские и английские
+/// варианты надписей окна.
 pub fn resurrection_text_found(text: &str) -> bool {
     let lower = text.to_lowercase();
-    lower.contains("воскрешен") || lower.contains("ближайший город")
+    lower.contains("воскрешен")
+        || lower.contains("возрожден")
+        || lower.contains("воскреснуть")
+        || lower.contains("resurrect")
+        || lower.contains("restart")
+        || lower.contains("nearest town")
+        || lower.contains("to town")
+        || lower.contains("ближайший город")
 }
 
 #[cfg(test)]
@@ -1783,6 +1790,12 @@ mod tests {
         assert!(resurrection_text_found("Воскрешение\nВ ближайший город"));
         assert!(resurrection_text_found("воскрешение"));
         assert!(resurrection_text_found("В БЛИЖАЙШИЙ ГОРОД"));
+        assert!(resurrection_text_found("Персонаж возрожден"));
+        assert!(resurrection_text_found("Нажмите, чтобы ВОСКРЕСНУТЬ"));
+        assert!(resurrection_text_found("Resurrect"));
+        assert!(resurrection_text_found("RESTART"));
+        assert!(resurrection_text_found("Nearest Town"));
+        assert!(resurrection_text_found("Return to TOWN"));
         // Обычный чат/строки урона — окна воскрешения нет.
         assert!(!resurrection_text_found(
             "gavgrav_27 получает от цели объект279_45 3,296,687 ед. урона."

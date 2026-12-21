@@ -26,6 +26,7 @@ pub const HP_ALERT_PERCENT: f32 = 15.0;
 const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 /// Сколько сканов подряд нужно для подтверждения низкого HP / восстановления.
 const CONFIRM_SCANS: u32 = 2;
+const RESURRECTION_FAIL_OPEN: u32 = 5;
 /// Безопасный порог HP для снятия защёлки тревоги смерти: защёлка снимается,
 /// только пока HP стабильно держится выше этого порога несколько сканов подряд.
 const HP_SAFE_PERCENT: f32 = 30.0;
@@ -59,6 +60,10 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 /// подтверждения: OCR дорогой (~0.4 c), поэтому при отсутствии окна его не
 /// дёргаем на каждом скане, а ждём этот интервал. Первая проверка — сразу.
 const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
+
+fn alert_requires_resurrection(hp: f32) -> bool {
+    hp < 1.0
+}
 
 /// Захватываемая часть клиента: 60% ширины и 50% высоты (верхний левый угол).
 const CAPTURE_W_PERCENT: i32 = 60;
@@ -488,6 +493,8 @@ struct ClientState {
     /// но окна нет (баг/телепорт/ресинк — персонаж жив). Тревога не стреляет,
     /// и дисконнект не объединяется с «зависшей» тревогой смерти.
     death_hold: bool,
+    resurrection_fail_streak: u32,
+    resurrection_fail_open: bool,
 }
 
 impl ClientState {
@@ -516,6 +523,8 @@ impl ClientState {
             latch_recovery_streak: 0,
             resurrection_check_at: None,
             death_hold: false,
+            resurrection_fail_streak: 0,
+            resurrection_fail_open: false,
         }
     }
 
@@ -534,6 +543,8 @@ impl ClientState {
             // Персонаж снова жив (HP восстановился после бага/ресинка):
             // сняаем удержание ложной смерти и таймер перепроверки окна.
             self.death_hold = false;
+            self.resurrection_fail_streak = 0;
+            self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
             if hp > HP_SAFE_PERCENT {
                 self.latch_recovery_streak = self.latch_recovery_streak.saturating_add(1);
@@ -554,6 +565,8 @@ impl ClientState {
             self.death_latched = false;
             self.latch_recovery_streak = 0;
             self.death_hold = false;
+            self.resurrection_fail_streak = 0;
+            self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
         }
         self.last_pid = pid;
@@ -568,6 +581,8 @@ impl ClientState {
         self.last_ack_ok = None;
         self.last_alert_hms = None;
         self.death_hold = false;
+        self.resurrection_fail_streak = 0;
+        self.resurrection_fail_open = false;
         self.resurrection_check_at = None;
     }
 
@@ -634,6 +649,82 @@ fn fire_alert(
         st.last_error = Some("Очередь Telegram недоступна".into());
     }
     sent
+}
+
+fn fire_death_alert(
+    tg_tx: &mpsc::Sender<TelegramRequest>,
+    st: &mut ClientState,
+    w: &L2Window,
+    enable_killer_ocr: bool,
+    chat_region: Option<&ScanRegion>,
+    ocr_language: &str,
+    hp: f32,
+    disc_seen_any: bool,
+    token: String,
+    chat_id: String,
+    now: Instant,
+) -> bool {
+    // Определение убийцы (OCR) выполняется только перед отправкой тревоги.
+    let killer: Option<String> = if enable_killer_ocr {
+        match chat_region {
+            Some(region) => match resolve_chat_rect(w, region) {
+                Some((cx, cy, cw, ch)) => {
+                    match win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) {
+                        Some(img) => {
+                            let (name, reason) = crate::ocr::detect_killer(
+                                true,
+                                &img.bgra,
+                                img.width,
+                                img.height,
+                                ocr_language,
+                            );
+                            if name.is_none() {
+                                let why = reason.unwrap_or_else(|| "причина неизвестна".into());
+                                eprintln!("[OCR] убийца не определён ({why}) — уведомление отправлено без строки «Убийца»");
+                            }
+                            name
+                        }
+                        None => {
+                            eprintln!("[OCR] захват области чата не удался — уведомление отправлено без убийцы");
+                            None
+                        }
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "[OCR] область чата меньше 8×8 px — уведомление отправлено без убийцы"
+                    );
+                    None
+                }
+            },
+            None => {
+                eprintln!("[OCR] область чата не выбрана — уведомление отправлено без убийцы");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let text = merged_death_text(hp, w.pid, disc_seen_any, killer.as_deref());
+    let photo =
+        win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h).map(|img| {
+            Arc::new(RawFrame {
+                width: img.width,
+                height: img.height,
+                bgra: img.bgra,
+            })
+        });
+    fire_alert(
+        tg_tx,
+        st,
+        TgKind::LiveAlert,
+        w.hwnd,
+        token,
+        chat_id,
+        text,
+        photo,
+        now,
+    )
 }
 
 /// Минимальный интервал между тревогами: true, если новая тревога подавлена
@@ -1846,103 +1937,63 @@ impl MonitorEngine {
                         cfg.min_alert_interval_sec,
                         "смерть",
                     );
-                } else if !st.resurrection_check_due(now) {
+                } else if alert_requires_resurrection(hp)
+                    && !retry_due
+                    && !st.resurrection_check_due(now)
+                {
                     // Удержание ложной смерти: окно «Воскрешение» ещё не
                     // подтверждено, таймер перепроверки не истёк — OCR не дёргаем.
                 } else {
-                    // Подтверждение НАСТОЯЩЕЙ смерти окном «Воскрешение»:
-                    // при HP 0% без окна (баг/телепорт/ресинк — персонаж
-                    // жив) ложное уведомление не отправляем; перепроверка
-                    // окна раз в RESURRECTION_RECHECK.
-                    st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
-                    let confirmed = match resurrection_dialog_present(w, &cfg.ocr_language) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            eprintln!("[RESURRECTION] проверка окна «Воскрешение» не удалась: {e} — тревога отложена");
-                            false
+                    let mut send_alert = true;
+                    if alert_requires_resurrection(hp) && !retry_due {
+                        st.resurrection_check_at = Some(now + RESURRECTION_RECHECK);
+                        match resurrection_dialog_present(w, &cfg.ocr_language) {
+                            Ok(true) => {
+                                st.resurrection_fail_streak = 0;
+                                st.resurrection_fail_open = false;
+                                st.death_hold = false;
+                            }
+                            Ok(false) => {
+                                st.resurrection_fail_streak =
+                                    st.resurrection_fail_streak.saturating_add(1);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[RESURRECTION] проверка окна «Воскрешение» не удалась: {e}"
+                                );
+                                st.resurrection_fail_streak =
+                                    st.resurrection_fail_streak.saturating_add(1);
+                            }
                         }
-                    };
-                    if !confirmed {
-                        st.death_hold = true;
-                        eprintln!(
-                            "[RESURRECTION] HP {:.1}%, но окна «Воскрешение» нет — ложная смерть (баг/телепорт/ресинк), тревога отложена, перепроверка через 1 с",
-                            hp
-                        );
+                        if st.resurrection_fail_streak >= RESURRECTION_FAIL_OPEN {
+                            st.death_hold = false;
+                            st.resurrection_fail_streak = 0;
+                            st.resurrection_fail_open = true;
+                            eprintln!("[RESURRECTION] окно Воскрешение не подтверждено (OCR недоступен), отправляю без подтверждения");
+                        } else if st.resurrection_fail_streak > 0 {
+                            st.death_hold = true;
+                            send_alert = false;
+                            eprintln!(
+                                "[RESURRECTION] HP {:.1}%, но окно «Воскрешение» не подтверждено — тревога отложена, перепроверка через 1 с",
+                                hp
+                            );
+                        }
                     } else {
                         st.death_hold = false;
-                        // Определение убийцы (OCR): ТОЛЬКО здесь, в цепочке
-                        // подтверждённой смерти (защёлка death_latched гарантирует
-                        // один прогон на событие) — на обычных сканах OCR не
-                        // вызывается. При enable_killer_ocr=false блок не
-                        // выполняется вовсе: ни захвата, ни процесса PowerShell,
-                        // текст тревоги остаётся прежним.
-                        let killer: Option<String> = if cfg.enable_killer_ocr {
-                            match cfg.chat_region.as_ref() {
-                                Some(region) => match resolve_chat_rect(w, region) {
-                                    Some((cx, cy, cw, ch)) => {
-                                        match win::capture_screen_region(
-                                            w.origin_x + cx,
-                                            w.origin_y + cy,
-                                            cw,
-                                            ch,
-                                        ) {
-                                            Some(img) => {
-                                                let (name, reason) = crate::ocr::detect_killer(
-                                                    true,
-                                                    &img.bgra,
-                                                    img.width,
-                                                    img.height,
-                                                    &cfg.ocr_language,
-                                                );
-                                                if name.is_none() {
-                                                    let why = reason.unwrap_or_else(|| {
-                                                        "причина неизвестна".into()
-                                                    });
-                                                    eprintln!("[OCR] убийца не определён ({why}) — уведомление отправлено без строки «Убийца»");
-                                                }
-                                                name
-                                            }
-                                            None => {
-                                                eprintln!("[OCR] захват области чата не удался — уведомление отправлено без убийцы");
-                                                None
-                                            }
-                                        }
-                                    }
-                                    None => {
-                                        eprintln!("[OCR] область чата меньше 8×8 px — уведомление отправлено без убийцы");
-                                        None
-                                    }
-                                },
-                                None => {
-                                    eprintln!("[OCR] область чата не выбрана — уведомление отправлено без убийцы");
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                        let text = merged_death_text(hp, w.pid, disc_seen_any, killer.as_deref());
-                        // Полный кадр клиента — только в память, для отправки фото в Telegram.
-                        let photo = win::capture_screen_region(
-                            w.origin_x, w.origin_y, w.client_w, w.client_h,
-                        )
-                        .map(|img| {
-                            Arc::new(RawFrame {
-                                width: img.width,
-                                height: img.height,
-                                bgra: img.bgra,
-                            })
-                        });
-                        // Тот же боевой пайплайн, что и у тестовой «смерти».
-                        let death_fired = fire_alert(
+                        st.resurrection_fail_streak = 0;
+                    }
+                    if send_alert {
+                        let death_fired = fire_death_alert(
                             &self.tg_tx,
                             st,
-                            TgKind::LiveAlert,
-                            w.hwnd,
+                            w,
+                            cfg.enable_killer_ocr,
+                            cfg.chat_region.as_ref(),
+                            &cfg.ocr_language,
+                            hp,
+                            disc_seen_any,
                             token,
                             chat_id,
-                            text,
-                            photo,
                             now,
                         );
                         if death_fired {
@@ -2111,11 +2162,16 @@ impl MonitorEngine {
             (Severity::Ok, "Мониторинг активен".to_string())
         };
 
-        let detail = if extra.is_empty() {
+        let mut detail = if extra.is_empty() {
             base
         } else {
             format!("{base} • {extra}")
         };
+        if st.is_some_and(|s| s.resurrection_fail_open) {
+            detail.push_str(
+                " • окно Воскрешение не подтверждено (OCR недоступен), отправляю без подтверждения",
+            );
+        }
 
         let state = if hp < HP_ALERT_PERCENT {
             match st {
@@ -2149,6 +2205,14 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alert_requires_resurrection_only_below_one_percent() {
+        assert!(alert_requires_resurrection(0.0));
+        assert!(alert_requires_resurrection(0.4));
+        assert!(!alert_requires_resurrection(1.0));
+        assert!(!alert_requires_resurrection(10.0));
+    }
 
     #[test]
     fn death_latch_blocks_repeats_until_hp_recovers() {
@@ -2278,30 +2342,45 @@ mod tests {
         let now = Instant::now();
         let mut st = ClientState::new();
         st.death_hold = true;
+        st.resurrection_fail_streak = 3;
         st.resurrection_check_at = Some(now);
         // Восстановление HP снимает удержание и таймер.
         st.track_hp(40.0);
         assert!(!st.death_hold, "восстановление HP снимает удержание");
+        assert_eq!(
+            st.resurrection_fail_streak, 0,
+            "восстановление HP сбрасывает счётчик ошибок OCR"
+        );
         assert!(
             st.resurrection_check_at.is_none(),
             "таймер снят вместе с удержанием"
         );
         // Перевзвод тоже снимает.
         st.death_hold = true;
+        st.resurrection_fail_streak = 3;
         st.resurrection_check_at = Some(now);
         st.rearm();
         assert!(
             !st.death_hold && st.resurrection_check_at.is_none(),
             "rearm снимает удержание"
         );
+        assert_eq!(
+            st.resurrection_fail_streak, 0,
+            "rearm сбрасывает счётчик ошибок OCR"
+        );
         // Смена PID снимает.
         st.note_pid(111);
         st.death_hold = true;
+        st.resurrection_fail_streak = 3;
         st.resurrection_check_at = Some(now);
         st.note_pid(222);
         assert!(
             !st.death_hold,
             "смена PID (персонаж/окно) снимает удержание"
+        );
+        assert_eq!(
+            st.resurrection_fail_streak, 0,
+            "смена PID сбрасывает счётчик ошибок OCR"
         );
     }
 
