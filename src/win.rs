@@ -80,6 +80,7 @@ const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -193,6 +194,13 @@ unsafe extern "system" {
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn GetLastError() -> u32;
     fn MoveFileExW(lpExistingFileName: *const u16, lpNewFileName: *const u16, dwFlags: u32) -> BOOL;
+    fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: BOOL, dwProcessId: u32) -> HANDLE;
+    fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> BOOL;
 }
 
 /// Создаёт или открывает именованный мьютекс (пространство имён `Local\`).
@@ -294,6 +302,32 @@ fn wide_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+fn process_image_name(pid: u32) -> Option<String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+
+    let mut path = vec![0u16; 32_768];
+    let mut size = path.len() as u32;
+    let succeeded = unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut size) };
+    unsafe { CloseHandle(process) };
+    if succeeded == 0 || size == 0 || size as usize > path.len() {
+        return None;
+    }
+
+    let path = String::from_utf16_lossy(&path[..size as usize]);
+    path.rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .map(str::to_lowercase)
+        .filter(|name| !name.is_empty())
+}
+
+fn is_game_process_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name == "l2.exe" || name.starts_with("l2") || name.contains("lineage")
+}
+
 unsafe fn inspect_window(hwnd: HWND) -> Option<L2Window> {
     if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
         return None;
@@ -339,6 +373,9 @@ unsafe fn inspect_window(hwnd: HWND) -> Option<L2Window> {
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
     if pid == 0 {
+        return None;
+    }
+    if !class_match && !process_image_name(pid).is_some_and(|name| is_game_process_name(&name)) {
         return None;
     }
 
@@ -529,4 +566,32 @@ pub fn local_time_hms() -> String {
         GetLocalTime(&mut st);
     }
     format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_game_process_name;
+
+    #[test]
+    fn game_process_name_matches_lineage_clients_only() {
+        for name in ["l2.exe", "l2_client.exe", "lineage2.exe"] {
+            assert!(
+                is_game_process_name(name),
+                "{name} должен считаться клиентом L2"
+            );
+        }
+        for name in [
+            "chrome.exe",
+            "firefox.exe",
+            "msedge.exe",
+            "discord.exe",
+            "notepad.exe",
+            "code.exe",
+        ] {
+            assert!(
+                !is_game_process_name(name),
+                "{name} не должен считаться клиентом L2"
+            );
+        }
+    }
 }
