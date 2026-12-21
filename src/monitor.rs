@@ -50,6 +50,13 @@ const TEST_SENTINEL: usize = 0;
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
 const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 
+fn retry_delay(retry_after: Option<u64>, attempts: u32) -> Duration {
+    match retry_after {
+        Some(seconds) => Duration::from_secs(seconds.max(1)),
+        None => Duration::from_secs(u64::from((3 * attempts).min(15))),
+    }
+}
+
 /// Кулдаун тестового дисконнекта после успешной доставки (как TEST_COOLDOWN).
 const TEST_DISCONNECT_COOLDOWN: Duration = Duration::from_secs(60);
 
@@ -1392,8 +1399,7 @@ impl MonitorEngine {
                         st.retry_pending = true;
                         st.last_ack_ok = Some(false);
                         let attempts = st.attempts.max(1);
-                        let secs = (3 * attempts).min(15) as u64;
-                        st.next_retry = Some(now + Duration::from_secs(secs));
+                        st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
                         st.last_error = Some(
                             res.error
                                 .clone()
@@ -1422,8 +1428,7 @@ impl MonitorEngine {
                             st.retry_pending = true;
                             st.last_ack_ok = Some(false);
                             let attempts = st.attempts.max(1);
-                            let secs = (3 * attempts).min(15) as u64;
-                            st.next_retry = Some(now + Duration::from_secs(secs));
+                            st.next_retry = Some(now + retry_delay(res.retry_after, attempts));
                             st.last_error = Some(
                                 res.error
                                     .clone()
@@ -1450,12 +1455,13 @@ impl MonitorEngine {
                     } else {
                         st.disconnect_retry_pending = true;
                         let attempts = st.disconnect_attempts.max(1);
-                        let secs = (3 * attempts).min(15) as u64;
+                        let delay = retry_delay(res.retry_after, attempts);
+                        let secs = delay.as_secs();
                         let err = res
                             .error
                             .clone()
                             .unwrap_or_else(|| "неизвестная ошибка Telegram".into());
-                        st.disconnect_next_retry = Some(now + Duration::from_secs(secs));
+                        st.disconnect_next_retry = Some(now + delay);
                         st.disconnect_last_error = Some(err.clone());
                         eprintln!(
                             "[DISCONNECT] delivery failed (hwnd 0x{:X}): {err} — retry in {secs}s",
@@ -1481,8 +1487,8 @@ impl MonitorEngine {
                         } else {
                             st.disconnect_retry_pending = true;
                             let attempts = st.disconnect_attempts.max(1);
-                            let secs = (3 * attempts).min(15) as u64;
-                            st.disconnect_next_retry = Some(now + Duration::from_secs(secs));
+                            st.disconnect_next_retry =
+                                Some(now + retry_delay(res.retry_after, attempts));
                             st.disconnect_last_error = Some(
                                 res.error
                                     .clone()
@@ -2650,6 +2656,14 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_delay_honors_rate_limit_and_keeps_regular_backoff() {
+        assert_eq!(retry_delay(Some(30), 1), Duration::from_secs(30));
+        assert_eq!(retry_delay(Some(0), 1), Duration::from_secs(1));
+        assert_eq!(retry_delay(None, 2), Duration::from_secs(6));
+        assert_eq!(retry_delay(None, 10), Duration::from_secs(15));
+    }
 
     #[test]
     fn hud_check_points_include_centers_and_inner_edges() {

@@ -61,6 +61,7 @@ pub struct TelegramResult {
     pub kind: TgKind,
     pub ok: bool,
     pub error: Option<String>,
+    pub retry_after: Option<u64>,
     pub notify_monitor: bool,
     pub client_key: Option<usize>,
 }
@@ -90,6 +91,7 @@ pub fn spawn_telegram_worker(
                             kind: req.kind,
                             ok: false,
                             error: Some(format!("Не удалось инициализировать сеть: {e}")),
+                            retry_after: None,
                             notify_monitor: req.notify_monitor,
                             client_key: req.client_key,
                         };
@@ -101,11 +103,19 @@ pub fn spawn_telegram_worker(
 
             while let Ok(req) = rx.recv() {
                 let outcome = send_request(&client, &req);
+                let (ok, error, retry_after) = match outcome {
+                    Ok(()) => (true, None, None),
+                    Err(error) => {
+                        let retry_after = error.retry_after();
+                        (false, Some(error.into_message()), retry_after)
+                    }
+                };
                 let result = TelegramResult {
                     id: req.id,
                     kind: req.kind,
-                    ok: outcome.is_ok(),
-                    error: outcome.err(),
+                    ok,
+                    error,
+                    retry_after,
                     notify_monitor: req.notify_monitor,
                     client_key: req.client_key,
                 };
@@ -127,17 +137,19 @@ fn deliver(
     ctx.request_repaint();
 }
 
-fn send_request(client: &reqwest::blocking::Client, req: &TelegramRequest) -> Result<(), String> {
+fn send_request(client: &reqwest::blocking::Client, req: &TelegramRequest) -> Result<(), TgError> {
     let token = req.token.trim();
     let chat_id = req.chat_id.trim();
     if token.is_empty() {
-        return Err("Не указан токен бота.".into());
+        return Err(TgError::Rejected("Не указан токен бота.".into()));
     }
     if !token.contains(':') {
-        return Err("Токен выглядит некорректно: ожидается формат 123456:ABC…".into());
+        return Err(TgError::Rejected(
+            "Токен выглядит некорректно: ожидается формат 123456:ABC…".into(),
+        ));
     }
     if chat_id.is_empty() {
-        return Err("Не указан Chat ID.".into());
+        return Err(TgError::Rejected("Не указан Chat ID.".into()));
     }
 
     // 1. Если есть кадр — пробуем отправить фото с подписью (sendPhoto).
@@ -150,7 +162,9 @@ fn send_request(client: &reqwest::blocking::Client, req: &TelegramRequest) -> Re
             match send_photo(client, token, chat_id, &caption, jpeg) {
                 Ok(()) => return Ok(()),
                 // Сеть недоступна — текстовое сообщение тоже не дойдёт, не ждём второй таймаут.
-                Err(TgError::Network(msg)) => return Err(msg),
+                Err(error @ TgError::Network(_)) => return Err(error),
+                // Лимит действует и на текстовый запрос, поэтому сохраняем паузу сервера.
+                Err(error @ TgError::RateLimited(_)) => return Err(error),
                 // Telegram отклонил фото (размер/формат) — отправляем хотя бы текст.
                 Err(TgError::Rejected(_)) => {}
             }
@@ -167,12 +181,24 @@ enum TgError {
     Network(String),
     /// Telegram ответил и отклонил запрос.
     Rejected(String),
+    /// Telegram ограничил частоту запросов и указал задержку до повтора.
+    RateLimited(u64),
 }
 
 impl TgError {
     fn into_message(self) -> String {
         match self {
             TgError::Network(m) | TgError::Rejected(m) => m,
+            TgError::RateLimited(seconds) => {
+                format!("Telegram ограничил частоту запросов. Повтор через {seconds} с.")
+            }
+        }
+    }
+
+    fn retry_after(&self) -> Option<u64> {
+        match self {
+            TgError::RateLimited(seconds) => Some(*seconds),
+            TgError::Network(_) | TgError::Rejected(_) => None,
         }
     }
 }
@@ -209,7 +235,7 @@ fn send_text(
     token: &str,
     chat_id: &str,
     text: &str,
-) -> Result<(), String> {
+) -> Result<(), TgError> {
     let url = format!("https://api.telegram.org/bot{token}/sendMessage");
     let body = json!({
         "chat_id": chat_id,
@@ -220,8 +246,8 @@ fn send_text(
         .post(&url)
         .json(&body)
         .send()
-        .map_err(|e| describe_send_error(&e, token))?;
-    check_response(resp, token).map_err(TgError::into_message)
+        .map_err(|e| TgError::Network(describe_send_error(&e, token)))?;
+    check_response(resp, token)
 }
 
 fn send_photo(
@@ -257,6 +283,11 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
         if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
             return Ok(());
         }
+        if value.get("error_code").and_then(Value::as_u64) == Some(429) {
+            if let Some(retry_after) = parse_retry_after(&body) {
+                return Err(TgError::RateLimited(retry_after));
+            }
+        }
         let desc = value
             .get("description")
             .and_then(|v| v.as_str())
@@ -270,6 +301,14 @@ fn check_response(resp: reqwest::blocking::Response, token: &str) -> Result<(), 
         "Telegram вернул HTTP {} без JSON-ответа",
         status.as_u16()
     )))
+}
+
+fn parse_retry_after(body_json: &str) -> Option<u64> {
+    let value: Value = serde_json::from_str(body_json).ok()?;
+    if value.get("error_code").and_then(Value::as_u64) != Some(429) {
+        return None;
+    }
+    value.get("parameters")?.get("retry_after")?.as_u64()
 }
 
 fn describe_send_error(err: &reqwest::Error, token: &str) -> String {
@@ -420,4 +459,22 @@ pub fn msg_test_disconnect_caption(info: &TestDisconnectInfo) -> String {
         info.cooldown,
         win::local_time_hms()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_retry_after;
+
+    #[test]
+    fn parse_retry_after_reads_telegram_rate_limit_parameter() {
+        assert_eq!(
+            parse_retry_after(r#"{"ok":false,"error_code":429,"parameters":{"retry_after":30}}"#),
+            Some(30)
+        );
+        assert_eq!(parse_retry_after(r#"{"ok":false,"error_code":429}"#), None);
+        assert_eq!(
+            parse_retry_after(r#"{"ok":false,"error_code":400,"parameters":{"retry_after":30}}"#),
+            None
+        );
+    }
 }
