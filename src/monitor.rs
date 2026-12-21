@@ -478,6 +478,7 @@ struct ClientState {
     disconnect_attempts: u32,
     disconnect_next_retry: Option<Instant>,
     disconnect_last_error: Option<String>,
+    last_alert_at: Option<Instant>,
     /// Последний известный PID окна: смена PID = персонаж/окно сменились.
     last_pid: u32,
     /// Защёлка тревоги смерти: пока true, повторные уведомления о смерти не
@@ -518,6 +519,7 @@ impl ClientState {
             disconnect_attempts: 0,
             disconnect_next_retry: None,
             disconnect_last_error: None,
+            last_alert_at: None,
             last_pid: 0,
             death_latched: false,
             latch_recovery_streak: 0,
@@ -765,6 +767,12 @@ fn death_state_due(st: &ClientState) -> bool {
         && (st.armed || st.retry_pending)
 }
 
+fn death_due_now(states: &HashMap<usize, ClientState>, hwnd: usize) -> bool {
+    states
+        .get(&hwnd)
+        .is_some_and(|st| death_state_due(st) && st.low_streak.saturating_add(1) >= CONFIRM_SCANS)
+}
+
 /// Проверка окна «Воскрешение» в центральной области клиента (тот же кроп,
 /// что и у детектора дисконнекта): захват → OCR → поиск надписей заголовка
 /// «Воскрешение» или кнопки «В ближайший город». Это подтверждение НАСТОЯЩЕЙ
@@ -887,9 +895,6 @@ struct MonitorEngine {
     /// Чёрный кадр (exclusive fullscreen): предупреждение отправлено при
     /// ПОЯВЛении состояния и снято при возврате к обычному кадру — не спамим.
     black_frame_warned: bool,
-    /// Время последней отправленной тревоги (смерть/дисконнект) — для
-    /// глобального минимального интервала между тревогами (MinAlertIntervalSec).
-    last_alert_time: Option<Instant>,
     /// Заметка «подавлено по интервалу» для статуса интерфейса (строится
     /// заново каждым сканом).
     alert_suppressed_note: Option<String>,
@@ -927,7 +932,6 @@ pub fn spawn_monitor(
                 test_disc_rx,
                 test_ocr_rx,
                 black_frame_warned: false,
-                last_alert_time: None,
                 alert_suppressed_note: None,
             };
             let mut next_tick = Instant::now();
@@ -960,6 +964,7 @@ impl MonitorEngine {
                         st.next_retry = None;
                         st.last_error = None;
                         st.last_ack_ok = Some(true);
+                        st.last_alert_at = Some(now);
                     } else {
                         st.retry_pending = true;
                         st.last_ack_ok = Some(false);
@@ -1017,6 +1022,7 @@ impl MonitorEngine {
                         st.disconnect_attempts = 0;
                         st.disconnect_next_retry = None;
                         st.disconnect_last_error = None;
+                        st.last_alert_at = Some(now);
                         eprintln!("[DISCONNECT] delivered (hwnd 0x{:X})", hwnd);
                     } else {
                         st.disconnect_retry_pending = true;
@@ -1720,9 +1726,8 @@ impl MonitorEngine {
 
         let mut detected: Vec<(L2Window, HudDetection)> = Vec::new();
         let enable_disc = cfg.enable_disconnect_detection;
-        // В этом скане видно окно «Переподключения» (для объединения смерти и
-        // дисконнекта в одно сообщение).
-        let mut disc_seen_any = false;
+        // HWND окон с видимым диалогом «Переподключение».
+        let mut disc_seen: HashSet<usize> = HashSet::new();
         // Заметка «подавлено по интервалу» перестраивается каждым сканом.
         self.alert_suppressed_note = None;
         for w in &windows {
@@ -1778,11 +1783,15 @@ impl MonitorEngine {
                     .is_some_and(|i| detect_disconnect(&i.bgra, i.width, i.height));
                 // Решения о подавлении принимаются ДО взятия мутабельного
                 // доступа к состоянию (иначе конфликтовать borrow'ы).
-                let death_due = self.death_due_now(&detected);
-                let interval_ok = self.alert_interval_ok(now, cfg.min_alert_interval_sec);
+                let death_due = death_due_now(&self.states, w.hwnd);
+                let interval_ok = !alert_interval_suppressed(
+                    self.states.get(&w.hwnd).and_then(|st| st.last_alert_at),
+                    now,
+                    cfg.min_alert_interval_sec,
+                );
                 let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
                 if seen {
-                    disc_seen_any = true;
+                    disc_seen.insert(w.hwnd);
                     st.disconnect_missing = 0;
                     let retry_due = st.disconnect_retry_pending
                         && st.disconnect_next_retry.is_none_or(|t| now >= t);
@@ -1805,7 +1814,7 @@ impl MonitorEngine {
                             // не дублируется.
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
-                                self.last_alert_time,
+                                st.last_alert_at,
                                 now,
                                 cfg.min_alert_interval_sec,
                                 "дисконнект (объединён с тревогой смерти)",
@@ -1813,7 +1822,7 @@ impl MonitorEngine {
                         } else if !interval_ok {
                             suppress_alert(
                                 &mut self.alert_suppressed_note,
-                                self.last_alert_time,
+                                st.last_alert_at,
                                 now,
                                 cfg.min_alert_interval_sec,
                                 "дисконнект",
@@ -1836,7 +1845,7 @@ impl MonitorEngine {
                                 height: img.height,
                                 bgra: img.bgra,
                             });
-                            let disc_fired = fire_disconnect(
+                            fire_disconnect(
                                 &self.tg_tx,
                                 st,
                                 TgKind::Disconnect,
@@ -1847,9 +1856,6 @@ impl MonitorEngine {
                                 Some(photo),
                                 now,
                             );
-                            if disc_fired {
-                                self.last_alert_time = Some(now);
-                            }
                         }
                     }
                 } else {
@@ -1896,7 +1902,11 @@ impl MonitorEngine {
             let hp = d.hp_percent;
             // Решение о подавлении по интервалу — до мутабельного доступа
             // к состоянию (иначе конфликтовать borrow'ы).
-            let interval_ok = self.alert_interval_ok(now, cfg.min_alert_interval_sec);
+            let interval_ok = !alert_interval_suppressed(
+                self.states.get(&w.hwnd).and_then(|st| st.last_alert_at),
+                now,
+                cfg.min_alert_interval_sec,
+            );
             let st = self.states.entry(w.hwnd).or_insert_with(ClientState::new);
             st.missing_streak = 0;
             // Смена PID окна (персонаж/окно сменились) снимает защёлку смерти.
@@ -1928,11 +1938,11 @@ impl MonitorEngine {
                     st.last_error =
                         Some("Не заданы токен бота или Chat ID — уведомление не отправлено".into());
                 } else if !interval_ok {
-                    // Глобальный минимальный интервал: тревога не отправляется,
+                    // Минимальный интервал этого окна: тревога не отправляется,
                     // взвод остаётся — выстрелит, когда интервал истечёт.
                     suppress_alert(
                         &mut self.alert_suppressed_note,
-                        self.last_alert_time,
+                        st.last_alert_at,
                         now,
                         cfg.min_alert_interval_sec,
                         "смерть",
@@ -1983,7 +1993,7 @@ impl MonitorEngine {
                         st.resurrection_fail_streak = 0;
                     }
                     if send_alert {
-                        let death_fired = fire_death_alert(
+                        fire_death_alert(
                             &self.tg_tx,
                             st,
                             w,
@@ -1991,14 +2001,11 @@ impl MonitorEngine {
                             cfg.chat_region.as_ref(),
                             &cfg.ocr_language,
                             hp,
-                            disc_seen_any,
+                            disc_seen.contains(&w.hwnd),
                             token,
                             chat_id,
                             now,
                         );
-                        if death_fired {
-                            self.last_alert_time = Some(now);
-                        }
                     }
                 }
             }
@@ -2017,22 +2024,6 @@ impl MonitorEngine {
         }
         let _ = self.ui_tx.send(UiEvent::Monitor(status));
         self.ctx.request_repaint();
-    }
-
-    /// Минимальный интервал между тревогами истёк: можно отправлять тревогу.
-    fn alert_interval_ok(&self, now: Instant, min_sec: u32) -> bool {
-        !alert_interval_suppressed(self.last_alert_time, now, min_sec)
-    }
-
-    /// Тревога смерти выстрелит в этом скане (для объединения дисконнекта в
-    /// одно сообщение): HP низкий, защёлка не висит, взвод есть, серия подтверждена.
-    fn death_due_now(&self, detected: &[(L2Window, HudDetection)]) -> bool {
-        detected.iter().any(|(w, d)| {
-            d.hp_percent < HP_ALERT_PERCENT
-                && self.states.get(&w.hwnd).is_some_and(|st| {
-                    death_state_due(st) && st.low_streak.saturating_add(1) >= CONFIRM_SCANS
-                })
-        })
     }
 
     fn build_status(
@@ -2282,6 +2273,33 @@ mod tests {
             now,
             300
         ));
+    }
+
+    #[test]
+    fn client_alert_intervals_are_independent() {
+        let now = Instant::now();
+        let mut client_a = ClientState::new();
+        let client_b = ClientState::new();
+        client_a.last_alert_at = Some(now);
+
+        assert!(alert_interval_suppressed(client_a.last_alert_at, now, 300));
+        assert!(!alert_interval_suppressed(client_b.last_alert_at, now, 300));
+    }
+
+    #[test]
+    fn death_due_now_only_checks_the_requested_window() {
+        let hwnd_a = 1;
+        let hwnd_b = 2;
+        let mut client_a = ClientState::new();
+        client_a.low_streak = CONFIRM_SCANS - 1;
+        let client_b = ClientState::new();
+        let states = HashMap::from([(hwnd_a, client_a), (hwnd_b, client_b)]);
+
+        assert!(death_due_now(&states, hwnd_a), "взведённое окно A готово");
+        assert!(
+            !death_due_now(&states, hwnd_b),
+            "окно B не должно объединяться"
+        );
     }
 
     #[test]
