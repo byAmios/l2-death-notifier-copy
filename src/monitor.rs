@@ -64,6 +64,10 @@ fn test_retry_expired(created: Instant, now: Instant) -> bool {
     now.duration_since(created) > TEST_RETRY_TTL
 }
 
+fn region_title_matches(region_title: &str, window_title: &str) -> bool {
+    region_title.is_empty() || window_title.eq_ignore_ascii_case(region_title)
+}
+
 /// Сколько сканов окно переподключения должно исчезнуть, чтобы состояние
 /// сбросилось и следующее появление снова вызвало уведомление.
 const DISCONNECT_REARM_SCANS: u32 = 2;
@@ -352,8 +356,7 @@ fn resolve_scan_rect(
     region: Option<&ScanRegion>,
     legacy: Option<HudRegion>,
 ) -> (i32, i32, i32, i32) {
-    let region = region
-        .filter(|r| r.window_title.is_empty() || w.title.eq_ignore_ascii_case(&r.window_title));
+    let region = region.filter(|r| region_title_matches(&r.window_title, &w.title));
     match (region, legacy) {
         (Some(r), _) => {
             // Доли → пиксели текущего размера клиента: область не «съезжает»
@@ -426,9 +429,12 @@ fn resolve_disconnect_rect(client_w: i32, client_h: i32) -> Result<(i32, i32, i3
 }
 
 /// Разрешает область чата для OCR в пиксели клиентской области окна L2:
-/// доли `region` → пиксели текущего размера клиента, срезка по границам окна.
-/// `None`, если область меньше 8×8 px — на таком кадре OCR бессмысленен.
+/// Доли `region` → пиксели текущего размера клиента, срезка по границам окна.
+/// `None`, если заголовок не совпадает или область меньше 8×8 px.
 fn resolve_chat_rect(w: &L2Window, region: &ScanRegion) -> Option<(i32, i32, i32, i32)> {
+    if !region_title_matches(&region.window_title, &w.title) {
+        return None;
+    }
     let (x, y, pw, ph) = region.to_px(w.client_w, w.client_h);
     let x = x.clamp(0, w.client_w.saturating_sub(1));
     let y = y.clamp(0, w.client_h.saturating_sub(1));
@@ -851,7 +857,7 @@ fn fire_death_alert(
                     }
                 }
                 None => {
-                    eprintln!("[OCR] область чата меньше 8×8 px");
+                    eprintln!("[OCR] область чата не подходит окну или меньше 8×8 px");
                 }
             },
             None => {
@@ -1609,7 +1615,7 @@ impl MonitorEngine {
         let Some((cx, cy, cw, ch)) = resolve_chat_rect(&w, &region) else {
             send_test_ocr(
                 &self.ui_tx,
-                "Область чата слишком мала (<8×8 px) — увеличьте область.".to_string(),
+                "Область чата не подходит этому окну или слишком мала (<8×8 px).".to_string(),
                 None,
                 0,
                 String::new(),
@@ -1835,7 +1841,7 @@ impl MonitorEngine {
         let region_used = cfg
             .scan_region
             .as_ref()
-            .filter(|r| r.window_title.is_empty() || w.title.eq_ignore_ascii_case(&r.window_title));
+            .filter(|r| region_title_matches(&r.window_title, &w.title));
         let (ox, oy, cw, ch) = resolve_scan_rect(w, region_used, cfg.hp_region);
         let Some(crop) = win::capture_screen_region(w.origin_x + ox, w.origin_y + oy, cw, ch)
         else {
@@ -2656,6 +2662,14 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn region_title_matches_any_matching_or_empty_title() {
+        assert!(region_title_matches("", "Lineage II"));
+        assert!(region_title_matches("Lineage II", "Lineage II"));
+        assert!(region_title_matches("lineage ii", "Lineage II"));
+        assert!(!region_title_matches("Другой клиент", "Lineage II"));
+    }
 
     #[test]
     fn retry_delay_honors_rate_limit_and_keeps_regular_backoff() {
