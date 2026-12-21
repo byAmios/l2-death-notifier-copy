@@ -48,9 +48,14 @@ const TEST_SENTINEL: usize = 0;
 /// повторными тестами. В окне TEST_COOLDOWN новое нажатие отклоняется (если
 /// не включена галочка «игнорировать кулдаун»).
 const TEST_COOLDOWN: Duration = Duration::from_secs(60);
+const TEST_RETRY_TTL: Duration = Duration::from_secs(120);
 
 /// Кулдаун тестового дисконнекта после успешной доставки (как TEST_COOLDOWN).
 const TEST_DISCONNECT_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn test_retry_expired(created: Instant, now: Instant) -> bool {
+    now.duration_since(created) > TEST_RETRY_TTL
+}
 
 /// Сколько сканов окно переподключения должно исчезнуть, чтобы состояние
 /// сбросилось и следующее появление снова вызвало уведомление.
@@ -215,6 +220,7 @@ pub struct TestDeathEvent {
     pub window_title: String,
     /// Время нажатия кнопки в интерфейсе.
     pub requested_at: SystemTime,
+    pub created: Instant,
     /// Обойти кулдаун (галочка «игнорировать кулдаун»): тест отправляется и
     /// внутри окна кулдауна, с пометкой в сообщении и логе.
     pub bypass_cooldown: bool,
@@ -1103,7 +1109,20 @@ impl MonitorEngine {
             .unwrap_or(false);
         if retry_due {
             if let Some(event) = self.last_test_event.clone() {
-                self.run_test_death(event, now, true);
+                if test_retry_expired(event.created, now) {
+                    let message = "Тест не доставлен: истёк лимит повторов (2 мин)";
+                    if let Some(st) = self.test_state.as_mut() {
+                        st.retry_pending = false;
+                        st.next_retry = None;
+                        st.attempts = 0;
+                        st.last_ack_ok = Some(false);
+                        st.last_error = Some(message.into());
+                    }
+                    eprintln!("[TEST] {message}");
+                    reject_test(&self.ui_tx, message);
+                } else {
+                    self.run_test_death(event, now, true);
+                }
             }
         }
 
@@ -2224,6 +2243,20 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_retry_expired_checks_ttl_boundary() {
+        let created = Instant::now();
+        assert!(!test_retry_expired(
+            created,
+            created + TEST_RETRY_TTL - Duration::from_secs(1)
+        ));
+        assert!(!test_retry_expired(created, created + TEST_RETRY_TTL));
+        assert!(test_retry_expired(
+            created,
+            created + TEST_RETRY_TTL + Duration::from_nanos(1)
+        ));
+    }
 
     #[test]
     fn alert_requires_resurrection_only_below_one_percent() {

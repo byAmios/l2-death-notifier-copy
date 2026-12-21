@@ -1444,6 +1444,7 @@ impl L2NotifierApp {
             let event = TestDeathEvent {
                 window_title: "TEST WINDOW (симуляция)".into(),
                 requested_at: SystemTime::now(),
+                created: Instant::now(),
                 bypass_cooldown: self.test_bypass_cooldown,
             };
             match self.test_tx.send(event) {
