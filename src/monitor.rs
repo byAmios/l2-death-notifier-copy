@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::config::{HudRegion, ScanRegion};
 use crate::detector::{
     analyze_disconnect, detect_disconnect, detect_hud, simulate_death_hp_zero,
-    simulate_disconnect_dialog, HudDetection,
+    simulate_disconnect_dialog, BarRect, HudDetection,
 };
 use crate::telegram::{self, RawFrame, TelegramRequest, TelegramResult, TgKind};
 use crate::win::{self, L2Window};
@@ -378,6 +378,25 @@ fn resolve_scan_rect(
     }
 }
 
+/// Точки проверки перекрытия в координатах клиентской области.
+fn hud_check_points(hp: &BarRect, mp: &BarRect, client_w: i32, client_h: i32) -> Vec<(i32, i32)> {
+    let max_x = client_w.saturating_sub(1).max(0);
+    let max_y = client_h.saturating_sub(1).max(0);
+    let clamp_point = |x: i32, y: i32| (x.clamp(0, max_x), y.clamp(0, max_y));
+
+    let mut points = Vec::with_capacity(6);
+    for rect in [hp, mp] {
+        let (x, y) = rect.center();
+        points.push(clamp_point(x, y));
+    }
+    for rect in [hp, mp] {
+        let y = (rect.y0 + rect.y1) / 2;
+        points.push(clamp_point(rect.x0.saturating_add(2), y));
+        points.push(clamp_point(rect.x1.saturating_sub(2), y));
+    }
+    points
+}
+
 /// Центральный кроп клиентской области для детектора дисконнекта: 60% ширины
 /// и 55% высоты по центру (x: 20%..80%, y: 20%..75%). Окно «Переподключение»
 /// появляется в центре клиента, поэтому детектор НЕ зависит от ручной области
@@ -442,10 +461,21 @@ pub fn scan_window(
     let detected = detect_hud(&img.bgra, img.width, img.height, w.client_w as usize);
     let on_top = match &detected {
         Some(d) => {
-            let (hx, hy) = d.hp_rect.center();
-            let (mx, my) = d.mp_rect.center();
-            win::is_l2_on_top_at(w.hwnd, w.origin_x + ox + hx, w.origin_y + oy + hy)
-                && win::is_l2_on_top_at(w.hwnd, w.origin_x + ox + mx, w.origin_y + oy + my)
+            let hp = BarRect {
+                x0: d.hp_rect.x0.saturating_add(ox),
+                y0: d.hp_rect.y0.saturating_add(oy),
+                x1: d.hp_rect.x1.saturating_add(ox),
+                y1: d.hp_rect.y1.saturating_add(oy),
+            };
+            let mp = BarRect {
+                x0: d.mp_rect.x0.saturating_add(ox),
+                y0: d.mp_rect.y0.saturating_add(oy),
+                x1: d.mp_rect.x1.saturating_add(ox),
+                y1: d.mp_rect.y1.saturating_add(oy),
+            };
+            hud_check_points(&hp, &mp, w.client_w, w.client_h)
+                .into_iter()
+                .all(|(x, y)| win::is_l2_on_top_at(w.hwnd, w.origin_x + x, w.origin_y + y))
         }
         None => false,
     };
@@ -2620,6 +2650,51 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_check_points_include_centers_and_inner_edges() {
+        let hp = BarRect {
+            x0: 10,
+            y0: 20,
+            x1: 50,
+            y1: 24,
+        };
+        let mp = BarRect {
+            x0: 12,
+            y0: 40,
+            x1: 52,
+            y1: 44,
+        };
+        assert_eq!(
+            hud_check_points(&hp, &mp, 100, 80),
+            vec![(30, 22), (32, 42), (12, 22), (48, 22), (14, 42), (50, 42)]
+        );
+    }
+
+    #[test]
+    fn hud_check_points_clamp_to_client_bounds() {
+        let hp = BarRect {
+            x0: -5,
+            y0: -8,
+            x1: 102,
+            y1: 84,
+        };
+        let mp = BarRect {
+            x0: 98,
+            y0: 75,
+            x1: 120,
+            y1: 90,
+        };
+        let points = hud_check_points(&hp, &mp, 100, 80);
+
+        assert!(points
+            .iter()
+            .all(|(x, y)| (0..100).contains(x) && (0..80).contains(y)));
+        assert_eq!(points[2], (0, 38));
+        assert_eq!(points[3], (99, 38));
+        assert_eq!(points[4], (99, 79));
+        assert_eq!(points[5], (99, 79));
+    }
 
     #[test]
     fn test_retry_expired_checks_ttl_boundary() {
