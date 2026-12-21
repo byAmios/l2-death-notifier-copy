@@ -64,6 +64,18 @@ fn test_retry_expired(created: Instant, now: Instant) -> bool {
     now.duration_since(created) > TEST_RETRY_TTL
 }
 
+fn state_should_retain(
+    window_present: bool,
+    missing_streak: u32,
+    awaiting_ack: bool,
+    disconnect_awaiting: bool,
+) -> bool {
+    window_present
+        || missing_streak < PRUNE_SCANS
+        || disconnect_awaiting
+        || (awaiting_ack && missing_streak < PRUNE_SCANS * 10)
+}
+
 fn region_title_matches(region_title: &str, window_title: &str) -> bool {
     region_title.is_empty() || window_title.eq_ignore_ascii_case(region_title)
 }
@@ -2468,14 +2480,15 @@ impl MonitorEngine {
             }
         }
 
-        // Забываем состояния давно закрытых окон (кроме тех, что ждут ответа Telegram).
+        // Забываем старые состояния; не удаляем окно с ожидающим дисконнектом.
         let states = &mut self.states;
         states.retain(|hwnd, st| {
-            all_hwnds.contains(hwnd)
-                || st.missing_streak < PRUNE_SCANS
-                || st.awaiting_ack
-                || st.resurrection_in_flight
-                || st.resurrection_stale_responses > 0
+            state_should_retain(
+                all_hwnds.contains(hwnd),
+                st.missing_streak,
+                st.awaiting_ack,
+                st.disconnect_awaiting,
+            )
         });
 
         let mut status = self.build_status(&windows, &detected);
@@ -2662,6 +2675,26 @@ impl MonitorEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_should_retain_obeys_window_and_ack_limits() {
+        assert!(state_should_retain(true, PRUNE_SCANS * 20, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS - 1, false, false));
+        assert!(state_should_retain(false, PRUNE_SCANS * 20, false, true));
+        assert!(state_should_retain(
+            false,
+            PRUNE_SCANS * 10 - 1,
+            true,
+            false
+        ));
+        assert!(!state_should_retain(false, PRUNE_SCANS * 10, true, false));
+        assert!(!state_should_retain(
+            false,
+            PRUNE_SCANS * 10 + 1,
+            true,
+            false
+        ));
+    }
 
     #[test]
     fn region_title_matches_any_matching_or_empty_title() {
