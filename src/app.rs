@@ -437,9 +437,9 @@ impl L2NotifierApp {
                     self.pending_test = None;
                 }
             }
-            TgKind::Disconnect => {
-                // Реальный дисконнект: состоянием окна и повторами доставки
-                // управляет фоновый монитор; в UI отдельный статус не выводим.
+            TgKind::Disconnect | TgKind::KillerFollowUp => {
+                // Состоянием дисконнекта управляет монитор; follow-up не меняет
+                // результат доставки основной тревоги.
             }
             TgKind::LiveAlert => {
                 let out = if res.ok {
@@ -2320,6 +2320,7 @@ fn test_title(kind: TgKind) -> &'static str {
         TgKind::TestDeath => "Тест смерти",
         TgKind::TestDisconnect => "Тест дисконнекта",
         TgKind::Disconnect => "Дисконнект",
+        TgKind::KillerFollowUp => "Убийца",
         TgKind::LiveAlert => "Тревога",
     }
 }

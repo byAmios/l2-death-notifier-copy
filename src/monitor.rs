@@ -8,7 +8,7 @@
 //! с нарастающей паузой, пока HP остаётся низким. На диск ничего не пишется.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -65,9 +65,27 @@ const DISCONNECT_REARM_SCANS: u32 = 2;
 /// подтверждения: OCR дорогой (~0.4 c), поэтому при отсутствии окна его не
 /// дёргаем на каждом скане, а ждём этот интервал. Первая проверка — сразу.
 const RESURRECTION_RECHECK: Duration = Duration::from_millis(1000);
+static KILLER_OCR_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alert_requires_resurrection(hp: f32) -> bool {
     hp < 1.0
+}
+
+fn next_killer_ocr_request_id() -> u64 {
+    KILLER_OCR_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn killer_follow_up_text(name: &str, pid: u32) -> String {
+    format!("Убийца: {name} (клиент L2 PID {pid})")
+}
+
+fn killer_response_matches(
+    expected_request_id: Option<u64>,
+    response_request_id: u64,
+    expected_pid: u32,
+    current_pid: Option<u32>,
+) -> bool {
+    expected_request_id == Some(response_request_id) && current_pid == Some(expected_pid)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,6 +546,14 @@ struct ClientState {
     resurrection_stale_responses: u32,
     resurrection_disc_seen: bool,
     last_hp_percent: Option<f32>,
+    killer_ocr_started: bool,
+    killer_ocr_pending: Option<KillerOcrPending>,
+}
+
+#[derive(Clone, Copy)]
+struct KillerOcrPending {
+    request_id: u64,
+    pid: u32,
 }
 
 impl ClientState {
@@ -564,6 +590,8 @@ impl ClientState {
             resurrection_stale_responses: 0,
             resurrection_disc_seen: false,
             last_hp_percent: None,
+            killer_ocr_started: false,
+            killer_ocr_pending: None,
         }
     }
 
@@ -587,6 +615,8 @@ impl ClientState {
             self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
             self.reset_resurrection_in_flight();
+            self.killer_ocr_started = false;
+            self.killer_ocr_pending = None;
             if hp > HP_SAFE_PERCENT {
                 self.latch_recovery_streak = self.latch_recovery_streak.saturating_add(1);
                 if self.latch_recovery_streak >= LATCH_RECOVERY_SCANS && self.death_latched {
@@ -610,6 +640,8 @@ impl ClientState {
             self.resurrection_fail_open = false;
             self.resurrection_check_at = None;
             self.reset_resurrection_in_flight();
+            self.killer_ocr_started = false;
+            self.killer_ocr_pending = None;
             self.disconnect_seen_streak = 0;
         }
         self.last_pid = pid;
@@ -628,6 +660,8 @@ impl ClientState {
         self.resurrection_fail_open = false;
         self.resurrection_check_at = None;
         self.reset_resurrection_in_flight();
+        self.killer_ocr_started = false;
+        self.killer_ocr_pending = None;
     }
 
     /// Пора ли проверять окно «Воскрешение» в этом скане: удержания нет —
@@ -714,6 +748,7 @@ fn fire_alert(
 
 fn fire_death_alert(
     tg_tx: &mpsc::Sender<TelegramRequest>,
+    ocr_request_tx: &mpsc::Sender<OcrRequest>,
     st: &mut ClientState,
     w: &L2Window,
     enable_killer_ocr: bool,
@@ -725,48 +760,7 @@ fn fire_death_alert(
     chat_id: String,
     now: Instant,
 ) -> bool {
-    // Определение убийцы (OCR) выполняется только перед отправкой тревоги.
-    let killer: Option<String> = if enable_killer_ocr {
-        match chat_region {
-            Some(region) => match resolve_chat_rect(w, region) {
-                Some((cx, cy, cw, ch)) => {
-                    match win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) {
-                        Some(img) => {
-                            let (name, reason) = crate::ocr::detect_killer(
-                                true,
-                                &img.bgra,
-                                img.width,
-                                img.height,
-                                ocr_language,
-                            );
-                            if name.is_none() {
-                                let why = reason.unwrap_or_else(|| "причина неизвестна".into());
-                                eprintln!("[OCR] убийца не определён ({why}) — уведомление отправлено без строки «Убийца»");
-                            }
-                            name
-                        }
-                        None => {
-                            eprintln!("[OCR] захват области чата не удался — уведомление отправлено без убийцы");
-                            None
-                        }
-                    }
-                }
-                None => {
-                    eprintln!(
-                        "[OCR] область чата меньше 8×8 px — уведомление отправлено без убийцы"
-                    );
-                    None
-                }
-            },
-            None => {
-                eprintln!("[OCR] область чата не выбрана — уведомление отправлено без убийцы");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let text = merged_death_text(hp, w.pid, disc_seen_any, killer.as_deref());
+    let text = merged_death_text(hp, w.pid, disc_seen_any, None);
     let photo =
         win::capture_screen_region(w.origin_x, w.origin_y, w.client_w, w.client_h).map(|img| {
             Arc::new(RawFrame {
@@ -775,7 +769,7 @@ fn fire_death_alert(
                 bgra: img.bgra,
             })
         });
-    fire_alert(
+    let sent = fire_alert(
         tg_tx,
         st,
         TgKind::LiveAlert,
@@ -785,7 +779,50 @@ fn fire_death_alert(
         text,
         photo,
         now,
-    )
+    );
+    if sent && hp < 1.0 && enable_killer_ocr && !st.killer_ocr_started {
+        st.killer_ocr_started = true;
+        match chat_region {
+            Some(region) => match resolve_chat_rect(w, region) {
+                Some((cx, cy, cw, ch)) => {
+                    match win::capture_screen_region(w.origin_x + cx, w.origin_y + cy, cw, ch) {
+                        Some(img) => {
+                            let request_id = next_killer_ocr_request_id();
+                            let request = OcrRequest::Killer {
+                                hwnd: w.hwnd,
+                                request_id,
+                                bgra: img.bgra,
+                                w: img.width,
+                                h: img.height,
+                                lang: ocr_language.to_string(),
+                            };
+                            match ocr_request_tx.send(request) {
+                                Ok(()) => {
+                                    st.killer_ocr_pending = Some(KillerOcrPending {
+                                        request_id,
+                                        pid: w.pid,
+                                    });
+                                }
+                                Err(error) => {
+                                    eprintln!("[OCR] не удалось поставить распознавание убийцы в очередь: {error}");
+                                }
+                            }
+                        }
+                        None => {
+                            eprintln!("[OCR] захват области чата не удался");
+                        }
+                    }
+                }
+                None => {
+                    eprintln!("[OCR] область чата меньше 8×8 px");
+                }
+            },
+            None => {
+                eprintln!("[OCR] область чата не выбрана");
+            }
+        }
+    }
+    sent
 }
 
 /// Минимальный интервал между тревогами: true, если новая тревога подавлена
@@ -878,6 +915,14 @@ enum OcrRequest {
         h: usize,
         lang: String,
     },
+    Killer {
+        hwnd: usize,
+        request_id: u64,
+        bgra: Vec<u8>,
+        w: usize,
+        h: usize,
+        lang: String,
+    },
 }
 
 enum OcrResponse {
@@ -885,6 +930,12 @@ enum OcrResponse {
         hwnd: usize,
         confirmed: bool,
         error: Option<String>,
+    },
+    Killer {
+        hwnd: usize,
+        request_id: u64,
+        name: Option<String>,
+        reason: Option<String>,
     },
 }
 
@@ -912,6 +963,25 @@ fn resurrection_ocr_worker(
                         confirmed: false,
                         error: Some(error),
                     },
+                };
+                if response_tx.send(response).is_err() {
+                    break;
+                }
+            }
+            OcrRequest::Killer {
+                hwnd,
+                request_id,
+                bgra,
+                w,
+                h,
+                lang,
+            } => {
+                let (name, reason) = crate::ocr::detect_killer(true, &bgra, w, h, &lang);
+                let response = OcrResponse::Killer {
+                    hwnd,
+                    request_id,
+                    name,
+                    reason,
                 };
                 if response_tx.send(response).is_err() {
                     break;
@@ -1107,11 +1177,22 @@ pub fn spawn_monitor(
 impl MonitorEngine {
     fn poll_ocr_responses(&mut self, now: Instant) {
         while let Ok(response) = self.ocr_response_rx.try_recv() {
-            let OcrResponse::Resurrection {
-                hwnd,
-                confirmed,
-                error,
-            } = response;
+            let (hwnd, confirmed, error) = match response {
+                OcrResponse::Resurrection {
+                    hwnd,
+                    confirmed,
+                    error,
+                } => (hwnd, confirmed, error),
+                OcrResponse::Killer {
+                    hwnd,
+                    request_id,
+                    name,
+                    reason,
+                } => {
+                    self.handle_killer_response(hwnd, request_id, name, reason);
+                    continue;
+                }
+            };
             let Some(st) = self.states.get_mut(&hwnd) else {
                 continue;
             };
@@ -1189,6 +1270,7 @@ impl MonitorEngine {
 
             fire_death_alert(
                 &self.tg_tx,
+                &self.ocr_request_tx,
                 st,
                 &w,
                 cfg.enable_killer_ocr,
@@ -1200,6 +1282,66 @@ impl MonitorEngine {
                 chat_id,
                 now,
             );
+        }
+    }
+
+    fn handle_killer_response(
+        &mut self,
+        hwnd: usize,
+        request_id: u64,
+        name: Option<String>,
+        reason: Option<String>,
+    ) {
+        let Some(st) = self.states.get_mut(&hwnd) else {
+            return;
+        };
+        let Some(pending) = st.killer_ocr_pending else {
+            return;
+        };
+        if pending.request_id != request_id {
+            return;
+        }
+        st.killer_ocr_pending = None;
+
+        let current_pid = win::find_l2_windows()
+            .into_iter()
+            .find(|window| window.hwnd == hwnd)
+            .map(|window| window.pid);
+        if !killer_response_matches(
+            Some(pending.request_id),
+            request_id,
+            pending.pid,
+            current_pid,
+        ) || st.last_pid != pending.pid
+        {
+            return;
+        }
+
+        let Some(name) = name else {
+            let reason = reason.unwrap_or_else(|| "причина неизвестна".into());
+            eprintln!("[OCR] убийца не определён ({reason})");
+            return;
+        };
+
+        let cfg = self.shared.lock().map(|c| c.clone()).unwrap_or_default();
+        let token = cfg.token.trim().to_string();
+        let chat_id = cfg.chat_id.trim().to_string();
+        if token.is_empty() || chat_id.is_empty() {
+            eprintln!("[OCR] имя убийцы распознано, но follow-up не отправлен: не заданы токен бота или Chat ID");
+            return;
+        }
+        let request = TelegramRequest {
+            id: telegram::next_request_id(),
+            kind: TgKind::KillerFollowUp,
+            token,
+            chat_id,
+            text: killer_follow_up_text(&name, pending.pid),
+            notify_monitor: false,
+            client_key: None,
+            photo: None,
+        };
+        if let Err(error) = self.tg_tx.send(request) {
+            eprintln!("[OCR] не удалось поставить follow-up об убийце в очередь Telegram: {error}");
         }
     }
 
@@ -2159,6 +2301,7 @@ impl MonitorEngine {
                 let window_gone = !all_hwnds.contains(&hwnd);
                 if window_gone {
                     st.reset_resurrection_in_flight();
+                    st.killer_ocr_pending = None;
                 }
                 let rearm_after = if window_gone {
                     CLOSED_REARM_SCANS
@@ -2266,6 +2409,7 @@ impl MonitorEngine {
                     if send_alert {
                         fire_death_alert(
                             &self.tg_tx,
+                            &self.ocr_request_tx,
                             st,
                             w,
                             cfg.enable_killer_ocr,
@@ -2658,6 +2802,21 @@ mod tests {
         // Ветка «HP ниже 15%» (не смерть): тот же порядок строк.
         let low_hp = merged_death_text(10.0, 6088, false, Some("Ghost Archer"));
         assert!(low_hp.contains("HP: 10.0% (порог 15%)\nУбийца: Ghost Archer\nКлиент L2"));
+    }
+
+    #[test]
+    fn killer_follow_up_message_has_expected_format() {
+        assert_eq!(
+            killer_follow_up_text("Барон Сир", 6088),
+            "Убийца: Барон Сир (клиент L2 PID 6088)"
+        );
+    }
+
+    #[test]
+    fn killer_response_is_ignored_when_pid_changes() {
+        assert!(killer_response_matches(Some(7), 7, 6088, Some(6088)));
+        assert!(!killer_response_matches(Some(7), 7, 6088, Some(9001)));
+        assert!(!killer_response_matches(Some(7), 7, 6088, None));
     }
 
     #[test]

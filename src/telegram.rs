@@ -25,6 +25,8 @@ pub enum TgKind {
     LiveAlert,
     /// Реальный дисконнект: окно «Переподключение» Lineage II.
     Disconnect,
+    /// Дополнительное сообщение с результатом OCR убийцы.
+    KillerFollowUp,
     /// Кнопка «Тест привязки к боту».
     TestTelegram,
     /// Кнопка «Тест смерти».
